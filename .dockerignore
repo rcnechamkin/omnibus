@@ -1,5 +1,6 @@
 # Ignore node_modules and Next.js build folders
 node_modules
+.test-tmp
 npm-debug.log
 .next
 out
@@ -33,3 +34,4 @@ public/banners/*
 __tests__
 coverage
 vitest.config.ts
+scripts/collected-sab-sandbox.py

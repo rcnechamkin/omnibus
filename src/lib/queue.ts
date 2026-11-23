@@ -59,7 +59,7 @@ function isNewerVersion(latest: string, current: string): boolean {
 }
 
 // NOTE: the deep storage scan (per-series folder-size walk + storage_deep_dive_cache) is owned by
-// the Rust engine (/api/diagnostics/storage → diagnostics::run_storage_scan), which writes Series.size,
+// the Rust engine (/api/diagnostics/storage â†’ diagnostics::run_storage_scan), which writes Series.size,
 // the storage_deep_dive_cache JSON the dashboard reads, and both the storage_deep_dive_last_run /
 // last_storage_scan timestamps. The old Node getFolderSize/runStorageScan walk was deleted; callers
 // (LIBRARY_SCAN below, the STORAGE_SCAN job) forward to the engine instead.
@@ -168,6 +168,7 @@ export async function syncSchedules() {
     // Unmatched-series retry sweep (discussion #177): budget-aware; default hourly.
     await addJob('UNMATCHED_SWEEP', config.unmatched_sweep_schedule || '1');
     await addJob('SYSTEM_HEALTH_CHECK', config.health_check_schedule || '0.25'); 
+    if (process.env.OMNIBUS_COLLECTED_AUTOMATION === 'on') await addJob('COLLECTED_RECONCILE', '0.03333333333333333');
 
     // Leave the GitHub update checker at 24 hours
     await omnibusQueue.add('UPDATE_CHECK', { type: 'UPDATE_CHECK' }, { repeat: { every: 24 * 60 * 60 * 1000 }, jobId: 'repeat_update_check' });
@@ -190,6 +191,12 @@ export function initWorker() {
 
         try {
             switch (type) {
+                case 'COLLECTED_RECONCILE': {
+                    const { runCollectedAutomation } = await import('./collected/automation');
+                    const message = await runCollectedAutomation();
+                    await prisma.jobLog.create({ data: { jobType: 'COLLECTED_RECONCILE', status: 'SUCCESS', message, durationMs: Date.now() - startTime } });
+                    break;
+                }
                 case 'SEARCH_AND_DOWNLOAD': {
                     const { requestId, name, year, isManga, publisher, skipIndexers } = job.data;
                     Logger.log(`[BullMQ] Forwarding automated search for ${name} (Year: ${year}, Manga: ${isManga}) to Rust Engine...`, 'info');
@@ -201,9 +208,9 @@ export function initWorker() {
                     // known-bad releases.
                     const freshReq = await prisma.request.findUnique({ where: { id: requestId } });
                     let dynamicYear: string | null = year ? String(year) : null;
-                    // #202: the engine anchors PACK candidates on series_year (beta.069) — that must
+                    // #202: the engine anchors PACK candidates on series_year (beta.069) â€” that must
                     // be the Series row's START year, not the job's per-issue year, or a sibling pack
-                    // ("Batman '66 (Collection) (2013-2018)") passes ±1 against mid-run issue years.
+                    // ("Batman '66 (Collection) (2013-2018)") passes Â±1 against mid-run issue years.
                     let seriesStartYear: string | null = null;
                     let allowPacksForThisRequest = false;
                     let failedItems: string[] = [];
@@ -247,7 +254,7 @@ export function initWorker() {
                     }
 
                     // Pack guard for brand-new issues: packs bypass the single-issue number check and
-                    // the off-series reverse guard (#181), and year-anchor on the SERIES year — so a
+                    // the off-series reverse guard (#181), and year-anchor on the SERIES year â€” so a
                     // "Complete Collection (2019)" can win the search for an issue that shipped this
                     // week (or hasn't shipped yet), download, and then fail import into a dead request.
                     // No pack reliably contains an issue this fresh, so suppress packs whenever the
@@ -255,7 +262,7 @@ export function initWorker() {
                     if (allowPacksForThisRequest && requestedIssueReleaseDate) {
                         const releasedMs = new Date(requestedIssueReleaseDate).getTime();
                         if (!isNaN(releasedMs) && Date.now() - releasedMs < 30 * 24 * 60 * 60 * 1000) {
-                            Logger.log(`[BullMQ] ${name} released ${requestedIssueReleaseDate} (or not yet) — too new for a pack to contain it. Disabling packs for this search.`, 'info');
+                            Logger.log(`[BullMQ] ${name} released ${requestedIssueReleaseDate} (or not yet) â€” too new for a pack to contain it. Disabling packs for this search.`, 'info');
                             allowPacksForThisRequest = false;
                         }
                     }
@@ -286,7 +293,7 @@ export function initWorker() {
                         
                         if (!resultData.success || !resultData.best_match) {
                             // MANUAL_DDL fallback: GetComics matched but only on a disabled/unsupported hoster
-                            // and no indexer release was found either — hold the link for human pickup instead
+                            // and no indexer release was found either â€” hold the link for human pickup instead
                             // of stalling (parity with automation.ts MANUAL_DDL).
                             if (resultData.manual_ddl?.url) {
                                 Logger.log(`[BullMQ] No auto-download client for ${name}. Holding GetComics link for manual download.`, 'warn');
@@ -298,13 +305,13 @@ export function initWorker() {
                             }
 
                             // If the requested issue simply isn't out yet, park it as UNRELEASED (not
-                            // STALLED) so the Series Monitor's existing UNRELEASED→PENDING refire picks
-                            // it up once it drops — instead of stranding it as a failure that never
+                            // STALLED) so the Series Monitor's existing UNRELEASEDâ†’PENDING refire picks
+                            // it up once it drops â€” instead of stranding it as a failure that never
                             // retries (parity with main beta.059). Only for the plain no-match case:
                             // stall_for_review means editions WERE found (so the issue is released) and
                             // genuinely need admin disambiguation.
                             if (!resultData.stall_for_review && requestedIssueReleaseDate && !isReleasedYet(requestedIssueReleaseDate, null)) {
-                                Logger.log(`[BullMQ] No match for ${name} yet — issue not released until ${requestedIssueReleaseDate}. Parking as UNRELEASED for the monitor to retry.`, 'info');
+                                Logger.log(`[BullMQ] No match for ${name} yet â€” issue not released until ${requestedIssueReleaseDate}. Parking as UNRELEASED for the monitor to retry.`, 'info');
                                 await prisma.request.update({ where: { id: requestId }, data: { status: 'UNRELEASED' } });
                                 break;
                             }
@@ -312,7 +319,7 @@ export function initWorker() {
                             const currentReq = await prisma.request.findUnique({ where: { id: requestId }, include: { user: true } });
 
                             if (resultData.stall_for_review) {
-                                // Editions WERE found — this is a genuine failure needing admin disambiguation.
+                                // Editions WERE found â€” this is a genuine failure needing admin disambiguation.
                                 // Keep it STALLED (counts against System Health) and notify.
                                 await prisma.request.update({ where: { id: requestId }, data: { status: 'STALLED' } });
                                 Logger.log(`[BullMQ] Search for ${name} needs admin review (${resultData.stall_reason ? 'multi-pack ambiguity' : 'multiple distinct editions'}). Stalling.`, 'warn');
@@ -325,10 +332,10 @@ export function initWorker() {
                                     publisher, year
                                 }).catch(() => {});
                             } else {
-                                // Searched everywhere and found nothing — normal for a brand-new or small-press
+                                // Searched everywhere and found nothing â€” normal for a brand-new or small-press
                                 // title that simply isn't released/indexed anywhere yet. Park as AWAITING_RELEASE
                                 // (NOT STALLED) so the Series Monitor re-searches it on a slow cadence and it never
-                                // drives System Health to Degraded (issue #175). No failure notification — an item
+                                // drives System Health to Degraded (issue #175). No failure notification â€” an item
                                 // that isn't out yet is not a failure.
                                 await prisma.request.update({ where: { id: requestId }, data: { status: 'AWAITING_RELEASE' } });
                                 Logger.log(`[BullMQ] No source found for ${name} yet. Parking as AWAITING_RELEASE for the monitor to retry.`, 'info');
@@ -392,7 +399,7 @@ export function initWorker() {
                                     }
                                     if (candidates.length > 1) Logger.log(`[BullMQ] Hoster '${cand.hoster}' failed for ${name}; trying next...`, 'info');
                                 }
-                                // Every candidate failed — surface a manually-resolvable link for pickup if
+                                // Every candidate failed â€” surface a manually-resolvable link for pickup if
                                 // present: a Cloudflare-gated GetComics /dls/ link, or an Anna's Archive
                                 // /md5/ link a keyless user must pass in-browser (downloadDirectFile already
                                 // holds the latter as MANUAL_DDL; this keeps the log accurate + is a backstop).
@@ -401,7 +408,7 @@ export function initWorker() {
                                     await prisma.request.update({ where: { id: requestId }, data: { status: 'MANUAL_DDL', downloadLink: manualHold.url, activeDownloadName: safeTitle } });
                                     Logger.log(`[BullMQ] All hosters failed for ${name}; holding link for manual download.`, 'warn');
                                 } else {
-                                    // Without this write the request stayed DOWNLOADING forever — invisible to
+                                    // Without this write the request stayed DOWNLOADING forever â€” invisible to
                                     // the stalled-retry cron (its reconciler only matches live client torrents)
                                     // and blocking the monitor's dedup from ever re-requesting the issue. Park
                                     // it STALLED: the cron retries the last link on its tight cadence, and the
@@ -423,7 +430,7 @@ export function initWorker() {
 
                             // Release dedup, parity with the DDL duplicateDownload check above (issue #174):
                             // six issue requests matching the same whole-run pack NZB must produce ONE client
-                            // download, not one per request. Park this request against the sibling's link —
+                            // download, not one per request. Park this request against the sibling's link â€”
                             // the importer's shared-link completion sweep (updateMany on downloadLink) closes
                             // it out when the single download imports, and the cron dead-lead release frees it
                             // if the lead permanently fails.
@@ -441,7 +448,7 @@ export function initWorker() {
 
                             Logger.log(`[BullMQ] Routing ${bestMatch.protocol.toUpperCase()} release to external client: ${clientConfig.name}`, 'info');
 
-                            // File manga under its own category/label in the client (manga → second configured category).
+                            // File manga under its own category/label in the client (manga â†’ second configured category).
                             await DownloadService.addDownload(clientConfig, bestMatch.downloadUrl, bestMatch.title, 0, 0, isManga || false);
 
                             await prisma.request.update({
@@ -459,7 +466,7 @@ export function initWorker() {
 
                 case 'UNMATCHED_SWEEP': {
                     // Unmatched-series retry sweep (discussion #177): the engine re-checks embedded
-                    // file metadata (series.json / ComicInfo — free) and, under an auto-accepting
+                    // file metadata (series.json / ComicInfo â€” free) and, under an auto-accepting
                     // matcher_mode, name-searches within the ComicVine budget. Detached like the
                     // watched-folder sweep: the engine writes the UNMATCHED_SWEEP JobLog itself.
                     await prisma.systemSetting.upsert({
@@ -515,7 +522,7 @@ export function initWorker() {
                     // --- MetadataCache housekeeping (shared CV/Metron response cache) ---
                     // Expiry uses the CURRENT admin TTLs (same read-time rule the cache itself
                     // applies), then a total-size cap deletes oldest-first. This job is pure
-                    // housekeeping — reads never serve expired rows regardless of when it runs.
+                    // housekeeping â€” reads never serve expired rows regardless of when it runs.
                     let metaCacheDeleted = 0;
                     try {
                         const ttlSettings = await prisma.systemSetting.findMany({
@@ -547,7 +554,7 @@ export function initWorker() {
                             if (oldest.length === 0) break;
                             const evicted = await prisma.metadataCache.deleteMany({ where: { key: { in: oldest.map(o => o.key) } } });
                             metaCacheDeleted += evicted.count;
-                            Logger.log(`[Cache Cleanup] Metadata cache over the ${Math.round(maxBytes / 1024 / 1024)}MB cap — evicted ${evicted.count} oldest entries.`, 'info');
+                            Logger.log(`[Cache Cleanup] Metadata cache over the ${Math.round(maxBytes / 1024 / 1024)}MB cap â€” evicted ${evicted.count} oldest entries.`, 'info');
                         }
                     } catch (e) {
                         Logger.log(`[Cache Cleanup] MetadataCache purge failed: ${getErrorMessage(e)}`, 'warn');
@@ -637,7 +644,7 @@ export function initWorker() {
 
                 // REPACK_ARCHIVES is handled exclusively by the Rust engine via /api/repack. The legacy
                 // Node BullMQ handler (serial, no WebP settings) was removed to guarantee a single
-                // repack engine — no producer enqueues this job type; the repack route forwards directly.
+                // repack engine â€” no producer enqueues this job type; the repack route forwards directly.
 
                 case 'WATCHED_FOLDER_SYNC': {
                     Logger.log(`[BullMQ] Forwarding Watched Folder Sync to Rust Engine...`, 'info');
@@ -793,7 +800,7 @@ export function initWorker() {
                         create: { key: 'last_series_json_sync', value: nowStr }
                     });
 
-                    // Default ON since discussion #182 — only an explicit "false" opts out (parity
+                    // Default ON since discussion #182 â€” only an explicit "false" opts out (parity
                     // with the engine's write_series_json gate; absent row = enabled).
                     const exportEnabled = await prisma.systemSetting.findUnique({ where: { key: 'export_series_json' } });
                     if (exportEnabled?.value === 'false') {
@@ -866,7 +873,7 @@ export function initWorker() {
                     if (Array.isArray(monitorData.notes)) for (const n of monitorData.notes) details += `${n}\n`;
 
                     // Only load requests that could match a candidate (same volumeId) instead of every
-                    // request ever — the dedup below never matches across different volumeIds, so a
+                    // request ever â€” the dedup below never matches across different volumeIds, so a
                     // whole-table load just to filter by volumeId scaled with request history and could
                     // OOM the worker on a large, long-lived instance.
                     const candidateVolumeIds = [...new Set((monitorData.candidates || []).map((c: any) => c.volume_id).filter(Boolean))] as string[];
@@ -887,7 +894,7 @@ export function initWorker() {
                         });
 
                         // A candidate with NO release date at all is almost always a just-solicited issue
-                        // the provider hasn't dated yet — is_released defaults TRUE in that case, which
+                        // the provider hasn't dated yet â€” is_released defaults TRUE in that case, which
                         // used to fire an immediate (premature) search that failed into a parked state.
                         // Treat it as not-yet-searchable: park AWAITING_RELEASE and let the Phase 3b sweep
                         // re-search on the slow cadence, by which time the date (or the issue) exists.
@@ -928,7 +935,7 @@ export function initWorker() {
 
                     // Phase 3 -- UNRELEASED upgrade sweep. Load only the UNRELEASED requests and only the
                     // series they reference (each issue projected to number + releaseDate) instead of the
-                    // entire library nested under every series — the old `series.findMany({ include: issues })`
+                    // entire library nested under every series â€” the old `series.findMany({ include: issues })`
                     // hydrated the whole Issue table into memory every tick. Queried AFTER the candidate loop
                     // so this-tick creations/upgrades are reflected.
                     const unreleasedRequests = await prisma.request.findMany({
@@ -963,18 +970,18 @@ export function initWorker() {
                     }
 
                     // Phase 3b -- dead-request re-search sweep. Parked states are re-searched on a slow,
-                    // release-friendly cadence (awaiting_retry_days, default 7) — instead of the tight
+                    // release-friendly cadence (awaiting_retry_days, default 7) â€” instead of the tight
                     // per-minute retry a real download failure gets:
-                    //   AWAITING_RELEASE — searched clean, no source had it yet (issue #175);
-                    //   MANUAL_DDL      — held for a manual click that never came. New hosters/releases may
+                    //   AWAITING_RELEASE â€” searched clean, no source had it yet (issue #175);
+                    //   MANUAL_DDL      â€” held for a manual click that never came. New hosters/releases may
                     //                     have appeared since; a one-click hold must not be a dead end;
-                    //   STALLED (dead)  — only the ones the 60s retry cron can't touch: no http download
+                    //   STALLED (dead)  â€” only the ones the 60s retry cron can't touch: no http download
                     //                     link (search errors, edition-ambiguity stalls) or retries
                     //                     exhausted (retryCount >= 3). Live STALLED stays with the cron.
                     // Previously ONLY AWAITING_RELEASE was swept; the other two were stuck until the admin
                     // DELETED the request, because the monitor's candidate dedup sees the existing request
                     // and never creates a fresh one. Snoozed items (an admin dismissed the health warning)
-                    // are skipped until their snooze expires (issue #175) — snooze is also the off switch
+                    // are skipped until their snooze expires (issue #175) â€” snooze is also the off switch
                     // for admins who want a MANUAL_DDL hold left alone.
                     let parkedRetried = 0;
                     const awaitingRetryDays = Math.max(1, parseInt(

@@ -91,11 +91,12 @@ export async function qbitAuthHeaders(
 }
 
 export const DownloadService = {
-  async addDownload(rawClient: any, downloadUrl: string, title: string, seedTimeLimit: number, seedRatio: number = 0, isManga: boolean = false) {
+  async addDownload(rawClient: any, downloadUrl: string, title: string, seedTimeLimit: number, seedRatio: number = 0, isManga: boolean = false, stage?: { category: string }) {
+    if (stage && (rawClient.type !== 'sab' || !/^[a-z0-9_-]{1,64}$/.test(stage.category))) throw new Error('Invalid staged download client/category');
     // Credentials are encrypted at rest; decrypt into a local copy before use.
     const client = { ...rawClient, pass: await decryptSecret(rawClient.pass), apiKey: await decryptSecret(rawClient.apiKey) };
     const cleanUrl = client.url.replace(/\/$/, '');
-    const categoryString = client.category || 'comics';
+    const categoryString = stage?.category || client.category || 'comics';
     // The category field is an ordered list: first = comics, optional second = manga. Route manga to the
     // second entry when present so comics and manga land in their own category/label in the download client;
     // everything else (and manga when only one category is configured) uses the first. The active-downloads
@@ -104,7 +105,7 @@ export const DownloadService = {
     const primaryCategory = (isManga && categoryList[1]) ? categoryList[1] : (categoryList[0] || 'comics');
     const networkHeaders = await getNetworkHeaders();
 
-    Logger.log(`[Download Service Debug] Preparing to add download to ${client.name} (${client.type}): Title: "${title}", URL: "${downloadUrl.substring(0, 60)}...", Category: ${primaryCategory}`, 'debug');
+    if (!stage) Logger.log(`[Download Service Debug] Preparing to add download to ${client.name} (${client.type}): Title: "${title}", URL: "${downloadUrl.substring(0, 60)}...", Category: ${primaryCategory}`, 'debug');
 
     const baseConfig = {
       headers: { 'User-Agent': 'Omnibus/1.0', ...networkHeaders },
@@ -133,7 +134,7 @@ export const DownloadService = {
             if (!isTrustedConfiguredOrigin(downloadUrl, [prowlarrUrl])) {
                 assertSafeFetchUrl(downloadUrl);
             }
-            const fileRes = await axios.get(downloadUrl, { responseType: 'arraybuffer', ...baseConfig, maxRedirects: 5, beforeRedirect: assertSafeRedirect });
+            const fileRes = await axios.get(downloadUrl, { responseType: 'arraybuffer', ...baseConfig, maxRedirects: 5, beforeRedirect: assertSafeRedirect, ...(stage ? { maxContentLength: 16 * 1024 * 1024 } : {}) });
             const candidate = Buffer.from(fileRes.data);
             // Issue #197 layer 2: a Cloudflare/login HTML page is never a valid .nzb/.torrent —
             // handing it over produces NZBGet's "Fetch: success / Scan: skipped". Discard and
@@ -143,7 +144,26 @@ export const DownloadService = {
             } else {
                 fileBuffer = candidate;
             }
-        } catch (err) { Logger.log(`[Proxy] File fetch skipped/failed (${getErrorMessage(err)}), using URL instead.`, 'info'); }
+        } catch (err) {
+            if (stage) throw new Error('Could not fetch staged NZB');
+            Logger.log(`[Proxy] File fetch skipped/failed (${getErrorMessage(err)}), using URL instead.`, 'info');
+        }
+      }
+
+      if (stage) {
+          // File-only, no addurl fallback: a timed-out add may already have created the job.
+          // Submission recovery reconciles the durable job name instead of sending it twice.
+          if (!fileBuffer || !/<nzb[\s>]/i.test(fileBuffer.toString('utf8', 0, 8192))) throw new Error('Staged input is not an NZB');
+          const form = new FormData();
+          for (const [key, value] of Object.entries({ apikey: client.apiKey || '', mode: 'addfile', cat: primaryCategory,
+              nzbname: title, output: 'json', script: 'None', pp: '2' })) form.append(key, value);
+          form.append('name', fileBuffer, { filename: `${title}.nzb`, contentType: 'application/x-nzb' });
+          const result = await axios.post(`${cleanUrl}/api`, form, { ...baseConfig, headers: { ...baseConfig.headers, ...form.getHeaders() } });
+          const ids = result.data?.nzo_ids;
+          if (result.data?.status !== true || !Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== 'string' || !ids[0]) {
+              throw new Error('Staged submission has no unique job receipt');
+          }
+          return { success: true, jobId: ids[0] as string };
       }
 
       if (client.type === 'qbit') {
@@ -230,6 +250,7 @@ export const DownloadService = {
       Logger.log(`[${client.type.toUpperCase()}] SUCCESS: Added ${title}`, 'success');
       return { success: true };
     } catch (error: unknown) {
+      if (stage) throw new Error('Staged submission uncertain; reconcile before retry');
       Logger.log(`[Download Service] Failed: ${getErrorMessage(error)}`, 'error');
       throw error;
     }

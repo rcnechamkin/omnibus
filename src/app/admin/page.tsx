@@ -668,6 +668,18 @@ const mappedRequests = requests.map(req => {
               
               <div className="p-2 sm:p-4 space-y-1 sm:space-y-2">
                 <h4 className="text-[10px] sm:text-xs font-black text-muted-foreground uppercase tracking-wider mb-1 sm:mb-2 px-2 pt-2">Library Management</h4>
+                <Link href="/collected-automation" className="flex items-start gap-3 group hover:bg-muted/50 p-3 rounded-md transition-colors">
+                  <div className="bg-primary/10 p-2 rounded-md group-hover:bg-primary/20 transition-colors"><Sparkles className="w-5 h-5 text-primary" /></div>
+                  <div className="pt-0.5"><h5 className="text-sm sm:text-base font-bold leading-none group-hover:text-primary transition-colors text-foreground">Completed-Series Automation</h5>
+                    <p className="text-[11px] sm:text-xs text-muted-foreground leading-snug mt-1.5">Schedule reviewed trade acquisitions, retaining original issues.</p></div>
+                </Link>
+                <Link href="/collected-acquisitions" className="flex items-start gap-3 group hover:bg-muted/50 p-3 rounded-md transition-colors">
+                  <div className="bg-primary/10 p-2 rounded-md group-hover:bg-primary/20 transition-colors"><Sparkles className="w-5 h-5 text-primary" /></div>
+                  <div className="pt-0.5">
+                    <h5 className="text-sm sm:text-base font-bold leading-none group-hover:text-primary transition-colors text-foreground">Collected Editions (Pilot)</h5>
+                    <p className="text-[11px] sm:text-xs text-muted-foreground leading-snug mt-1.5">Find collected volumes and validate staged downloads.</p>
+                  </div>
+                </Link>
                 <Link href="/admin/smart-match" className="flex items-start gap-3 group hover:bg-muted/50 p-3 rounded-md transition-colors">
                   <div className="bg-primary/10 p-2 rounded-md group-hover:bg-primary/20 transition-colors"><Sparkles className="w-5 h-5 text-primary" /></div>
                   <div className="pt-0.5">

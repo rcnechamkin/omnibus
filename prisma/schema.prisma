@@ -61,6 +61,35 @@ model User {
   libraryAccess       UserLibraryAccess[]
 }
 
+// Separate from Request: the normal importer/automation queue must never publish a staged trade.
+model CollectedAcquisition {
+  id                 String   @id @default(cuid())
+  userId             String
+  // Immutable actor id, intentionally not a cascading User relation: account deletion must not
+  // erase the receipt/reservation for a possibly submitted external download.
+  idempotencyKey     String
+  fingerprint        String
+  targetJson         String
+  candidatesJson     String   @default("[]")
+  selectionJson      String?
+  encryptedUrl       String?
+  releaseKey         String?  @unique
+  state              String   @default("REVIEW")
+  submitName         String   @unique
+  clientId           String?
+  category           String?
+  jobId              String?
+  stagedPath         String?
+  receiptJson        String?
+  approvedBy         String?
+  approvedAt         DateTime?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, state])
+}
+
 model ApiKey {
   id          String    @id @default(cuid())
   name        String

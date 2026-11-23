@@ -4,7 +4,8 @@
 // A caller sends BOTH headers:
 //   X-Api-Key:      an admin API key whose `allowOnBehalf` flag an admin switched on
 //   X-Omnibus-User: the username of the member to act as
-// and may then use exactly two routes: GET /api/search and GET/POST /api/request. Everything else still needs a
+// and may then use GET /api/search, GET/POST /api/request, and the default-off collected-acquisitions route.
+// Collected transfers/validation still require a separate administrator session. Everything else needs a
 // session. The named member must exist and must not be an admin; their own Request permission, auto-approve and
 // approval rules apply unchanged. Each use is written to the audit log.
 import crypto from 'crypto';

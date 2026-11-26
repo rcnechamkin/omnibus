@@ -19,6 +19,8 @@ vi.mock('@/lib/collected/service', () => ({ createIntent: mocks.create, discover
     submit: mocks.submit, reconcile: mocks.reconcile, changeSelection: vi.fn() }));
 vi.mock('@/lib/collected/validate', () => ({ validateIntent: mocks.validate }));
 vi.mock('@/lib/collected/originals', () => ({ verifyOriginal: vi.fn().mockResolvedValue(undefined) }));
+const publication = vi.hoisted(() => ({ active: vi.fn(async () => false), tick: vi.fn(async (_renew?: () => Promise<void>) => 'Nothing to publish') }));
+vi.mock('@/lib/collected/publication', () => ({ publicationActive: publication.active, runPublicationTick: publication.tick }));
 import registry from '@/lib/collected/invincible-registry.json';
 import { configureAutomation, readAutomationPolicy, runCollectedAutomation } from '@/lib/collected/automation';
 import { CollectedError } from '@/lib/collected/pilots';
@@ -130,5 +132,26 @@ describe('completed-run scheduled staging', () => {
         expect(await runCollectedAutomation()).toMatch(/retained.*without automatic retry/);
         expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ state: 'FAILED' }) }));
         expect(mocks.submit).not.toHaveBeenCalled();
+    });
+    it('renews the lease by compare-and-swap during a long publication step and aborts once it is lost', async () => {
+        publication.active.mockResolvedValue(true);
+        let first = '', second = '';
+        publication.tick.mockImplementationOnce(async renew => {
+            first = mocks.settings.get('collected_automation_lease_v1')!;
+            await new Promise(resolve => setTimeout(resolve, 5));
+            await renew!();
+            second = mocks.settings.get('collected_automation_lease_v1')!;
+            mocks.settings.set('collected_automation_lease_v1', JSON.stringify({ token: 'another-worker', expires: Date.now() + 60000 }));
+            await expect(renew!()).rejects.toThrow(/lease lost/);
+            return 'stopped';
+        });
+        await configureAutomation('admin', false, false, 1);
+        expect(await runCollectedAutomation()).toMatch(/No enabled/);
+        expect(publication.tick).toHaveBeenCalledOnce();
+        expect(JSON.parse(second).token).toBe(JSON.parse(first).token);
+        expect(JSON.parse(second).expires).toBeGreaterThan(JSON.parse(first).expires);
+        // The other worker's lease is left alone when this run finishes.
+        expect(JSON.parse(mocks.settings.get('collected_automation_lease_v1')!).token).toBe('another-worker');
+        publication.active.mockResolvedValue(false);
     });
 });

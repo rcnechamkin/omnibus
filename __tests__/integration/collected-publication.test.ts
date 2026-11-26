@@ -19,6 +19,8 @@ type Book = { id: string; url: string; seriesId: string; metadata: Record<string
 let komga: { series: { id: string; url: string; metadata: Record<string, unknown> }[]; books: Book[]; scans: number; patches: { route: string; body: Record<string, unknown> }[]; badKey: number };
 let n = 0;
 
+// Free space is the host's; pin it so the 10 GiB reserve check is deterministic (low-space test overrides).
+const ample = () => vi.spyOn(fs, 'statfs').mockResolvedValue({ bavail: 1024 ** 2, bsize: 1024 ** 2 } as Awaited<ReturnType<typeof fs.statfs>>);
 const sha = (b: Buffer | string) => crypto.createHash('sha256').update(b).digest('hex');
 const exists = (p: string) => fs.lstat(p).then(() => true, () => false);
 const seriesDir = () => path.join(publish, 'Image', 'Invincible - Collected Editions (Original TPBs)');
@@ -82,6 +84,7 @@ beforeEach(async () => {
     komga = { series: [], books: [], scans: 0, patches: [], badKey: 0 };
     await db.collectedPublication.deleteMany(); await db.collectedAcquisition.deleteMany();
     await pub.configurePublication('admin', true);
+    ample();
 });
 afterEach(() => vi.restoreAllMocks());
 afterAll(async () => {
@@ -183,7 +186,7 @@ describe('collected publication journal', () => {
         await ticks(1);
         expect(await journal(row.id)).toMatchObject({ state: 'WAITING', waitReason: 'ledger_unwritable' });
         expect(await exists(seriesDir())).toBe(false);
-        vi.restoreAllMocks();
+        vi.restoreAllMocks(); ample();
         await ticks(1);
         expect(await journal(row.id)).toMatchObject({ state: 'WAITING', waitReason: 'komga_unconfigured' });
         expect(await exists(path.join(seriesDir(), 'Invincible - 005 - The Facts of Life.cbr'))).toBe(true);
@@ -210,12 +213,100 @@ describe('collected publication journal', () => {
         expect(await fs.readFile(destination, 'utf8')).toBe('test-only-other-book');
     });
 
-    it('holds an existing series folder without an ownership marker', async () => {
+    it('holds an existing series folder without an ownership marker that has foreign content', async () => {
         await fs.mkdir(seriesDir(), { recursive: true });
+        await fs.writeFile(path.join(seriesDir(), 'notes.txt'), 'test-only-foreign');
         const { row } = await intent('invincible-original-05');
         await ticks(1);
         expect(await journal(row.id)).toMatchObject({ state: 'HELD', holdReason: 'destination_unowned' });
-        expect(await fs.readdir(seriesDir())).toEqual([]);
+        expect(await fs.readdir(seriesDir())).toEqual(['notes.txt']);
+    });
+
+    it('claims a folder it created when the marker write failed, then continues', async () => {
+        const { row } = await intent('invincible-original-05');
+        const rename = fs.rename.bind(fs); let failed = false;
+        vi.spyOn(fs, 'rename').mockImplementation(async (a, b) => {
+            if (!failed && String(b).endsWith('avrana-edition-publication.json')) { failed = true; throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); }
+            return rename(a, b);
+        });
+        await ticks(1);
+        expect(await journal(row.id)).toMatchObject({ state: 'WAITING', waitReason: 'destination_unwritable', resumeState: 'LEDGERED' });
+        const leftovers = await fs.readdir(seriesDir());
+        expect(leftovers).toHaveLength(1);
+        expect(leftovers[0].startsWith('.avrana-marker-') && leftovers[0].endsWith('.tmp')).toBe(true);
+        await ticks(1);
+        expect(await journal(row.id)).toMatchObject({ state: 'WAITING', waitReason: 'komga_unconfigured' });
+        expect(JSON.parse(await fs.readFile(path.join(seriesDir(), 'avrana-edition-publication.json'), 'utf8')).volumes).toHaveLength(1);
+    });
+
+    it('takes over a stale ledger lock but waits on a fresh one', async () => {
+        const lock = ledger + '.lock';
+        await fs.writeFile(lock, JSON.stringify({ pid: 1, token: 'other-writer', created_at: new Date().toISOString() }));
+        const { row } = await intent('invincible-original-05');
+        await ticks(1);
+        expect(await journal(row.id)).toMatchObject({ state: 'WAITING', waitReason: 'ledger_busy' });
+        expect(JSON.parse(await fs.readFile(lock, 'utf8')).token).toBe('other-writer');
+        const old = new Date(Date.now() - 6 * 60000);
+        await fs.writeFile(lock, JSON.stringify({ pid: 1, token: 'dead-writer', created_at: old.toISOString() }));
+        await fs.utimes(lock, old, old);
+        await ticks(1);
+        expect(await journal(row.id)).toMatchObject({ state: 'WAITING', waitReason: 'komga_unconfigured' });
+        expect(await exists(lock)).toBe(false);
+        expect((await fs.readdir(path.dirname(ledger))).filter(name => name !== 'quiet.json')).toEqual([]);
+        expect((await readLedger()).records).toHaveLength(2);
+    });
+
+    it('waits on a young partial from an overlapping copy, holds an old one, and renews the lease during a copy', async () => {
+        vi.spyOn(fs, 'statfs').mockResolvedValue({ bavail: 1, bsize: 4096 } as Awaited<ReturnType<typeof fs.statfs>>);
+        const { row } = await intent('invincible-original-05');
+        await ticks(1);
+        const planned = (await journal(row.id))!;
+        ample();
+        const partial = path.join(seriesDir(), '.avrana-' + planned.planHash + '.partial');
+        await fs.writeFile(partial, 'test-only-in-flight');
+        await ticks(1);
+        expect(await journal(row.id)).toMatchObject({ state: 'WAITING', waitReason: 'copy_in_progress', resumeState: 'LEDGERED' });
+        const old = new Date(Date.now() - 20 * 60000); await fs.utimes(partial, old, old);
+        await ticks(1);
+        expect(await journal(row.id)).toMatchObject({ state: 'HELD', holdReason: 'partial_retained' });
+        expect(await fs.readFile(partial, 'utf8')).toBe('test-only-in-flight');
+        // Another volume copies while renewing the caller's lease; a lost lease aborts before the final name.
+        const next = await intent('invincible-original-04');
+        const lost = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error('lease lost'));
+        await pub.runPublicationTick(lost);
+        expect(lost).toHaveBeenCalledTimes(2);
+        expect(await exists(path.join(seriesDir(), 'Invincible - 004 - Head of the Class.cbr'))).toBe(false);
+        expect(await journal(next.row.id)).toMatchObject({ state: 'LEDGERED', lastError: 'unexpected_failure' });
+        const renew = vi.fn().mockResolvedValue(undefined);
+        const fresh = await intent('invincible-original-03');
+        await pub.runPublicationTick(renew); // the aborted volume now waits on its own young partial
+        await pub.runPublicationTick(renew);
+        expect(await journal(next.row.id)).toMatchObject({ state: 'WAITING', waitReason: 'copy_in_progress' });
+        expect(await journal(fresh.row.id)).toMatchObject({ state: 'WAITING', waitReason: 'komga_unconfigured' });
+        expect(renew.mock.calls.length).toBeGreaterThanOrEqual(3);
+    });
+
+    it('re-approves a stale identity approval only after re-hashing the new staged file', async () => {
+        const held = await intent('invincible-original-05', { identityVerified: false });
+        await pub.approveIdentity(held.row, 'admin', 'Checked first download');
+        // The archive is replaced and re-checked: the old approval no longer matches.
+        const replacement = Buffer.from('test-only-replacement-archive-bytes');
+        await fs.writeFile(held.file, replacement);
+        const receipt = { ...JSON.parse(held.row.receiptJson!), sha256: sha(replacement), bytes: replacement.length };
+        const updated = await db.collectedAcquisition.update({ where: { id: held.row.id }, data: { receiptJson: JSON.stringify(receipt) } });
+        await ticks(1);
+        expect(await journal(held.row.id)).toMatchObject({ state: 'HELD', holdReason: 'approval_stale' });
+        await fs.writeFile(held.file, 'test-only-tampered-after-receipt-xx');
+        await expect(pub.approveIdentity(updated, 'admin', 'Checked again')).rejects.toMatchObject({ status: 409 });
+        await fs.writeFile(held.file, replacement);
+        const again = await pub.approveIdentity(updated, 'admin', 'Checked the replacement');
+        expect(again).toMatchObject({ state: 'PLANNED', holdReason: null, approvedSha256: sha(replacement), approvalNote: 'Checked the replacement' });
+        await ticks(1);
+        expect(await journal(held.row.id)).toMatchObject({ state: 'WAITING', waitReason: 'komga_unconfigured' });
+        expect(await exists(path.join(seriesDir(), 'Invincible - 005 - The Facts of Life.cbr'))).toBe(true);
+        // Any other held reason is not re-approvable.
+        await db.collectedPublication.update({ where: { acquisitionId: held.row.id }, data: { state: 'HELD', holdReason: 'destination_conflict', approvedSha256: 'c'.repeat(64) } });
+        await expect(pub.approveIdentity(updated, 'admin', 'Another note')).rejects.toMatchObject({ status: 409 });
     });
 
     it('waits on low space before creating any partial copy', async () => {

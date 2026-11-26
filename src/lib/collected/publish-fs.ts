@@ -93,6 +93,22 @@ export async function writeMarker(dir: string, marker: Marker): Promise<void> {
     await syncDirectory(dir).catch(() => undefined);
 }
 
+const OWN_LEFTOVER = /^\.avrana-(?:[0-9a-f]{64}\.partial|marker-[0-9a-f-]{36}\.tmp)$/;
+/**
+ * True when a folder holds nothing but this lane's own leftovers (a partial copy or a marker temp
+ * file), e.g. after a crash between mkdir and the first marker write. Anything else is foreign.
+ */
+export async function onlyOwnLeftovers(dir: string): Promise<boolean> {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    return entries.every(e => e.isFile() && !e.isSymbolicLink() && OWN_LEFTOVER.test(e.name));
+}
+
+/** Age of a partial copy in milliseconds, or null if absent. */
+export async function partialAge(partial: string): Promise<number | null> {
+    const stat = await fs.lstat(partial).catch(() => null);
+    return stat ? Date.now() - stat.mtimeMs : null;
+}
+
 /** Create one missing directory level (never recursive, never through a symlink). */
 export async function ensureDirectory(root: string, dir: string): Promise<boolean> {
     await assertSafePath(root, dir);
@@ -126,7 +142,11 @@ export async function existingFile(file: string): Promise<{ size: number; ino: n
  * Copy into an exclusive partial file, fsync, then verify hash, size and source stability.
  * The partial is never truncated, reused or adopted; on any failure it stays for an operator.
  */
-export async function copyToPartial(source: string, partial: string, sha256: string, size: number): Promise<void> {
+export async function copyToPartial(source: string, partial: string, sha256: string, size: number, heartbeat?: () => Promise<void>): Promise<void> {
+    let lastBeat = Date.now();
+    const beat = async (force = false) => {
+        if (heartbeat && (force || Date.now() - lastBeat > 30000)) { await heartbeat(); lastBeat = Date.now(); }
+    };
     let input;
     try { input = await fs.open(source, 'r'); } catch { throw new PublishFsError('source_unavailable'); }
     try {
@@ -146,11 +166,13 @@ export async function copyToPartial(source: string, partial: string, sha256: str
                 let written = 0;
                 while (written < bytesRead) written += (await output.write(buffer, written, bytesRead - written, position + written)).bytesWritten;
                 position += bytesRead;
+                await beat();
             }
             await output.sync();
         } finally { await output.close(); }
         const after = await fs.stat(source);
         if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ino !== before.ino || hash.digest('hex') !== sha256) throw new PublishFsError('source_changed');
+        await beat(true); // renew before the full re-hash of the partial
         const copied = await fs.stat(partial);
         if (copied.size !== size || await sha256File(partial) !== sha256) throw new PublishFsError('source_changed');
     } finally { await input.close(); }

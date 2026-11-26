@@ -12,6 +12,7 @@ import { publicationActive, runPublicationTick } from './publication';
 const KEY = 'collected_automation_policy_v1';
 const LOCK = 'collected_automation_lease_v1';
 const DAY = 86400000;
+export const LEASE_MS = 10 * 60000;
 export const AUTOMATION_MANIFEST_SHA = DEFAULT_MANIFEST_SHA;
 type Policy = { enabled: boolean; approvedBy: string; approvedAt: string; manifestSha256: string;
     scope: 'stage_only'; authorizedSource: true; maxPerDay: number; dailyByteBudget: number; minimumFreeBytes: number };
@@ -98,19 +99,27 @@ export async function runCollectedAutomation() {
     let prior: { expires?: number } = {};
     try { prior = JSON.parse(empty.value || '{}'); } catch { return status('Invalid lease; operator review required'); }
     if ((prior.expires || 0) > Date.now()) return 'Another collected run is active';
-    const lease = JSON.stringify({ token: crypto.randomUUID(), expires: Date.now() + 10 * 60000 });
+    const token = crypto.randomUUID();
+    let lease = JSON.stringify({ token, expires: Date.now() + LEASE_MS });
     const acquired = await prisma.systemSetting.updateMany({ where: { key: LOCK, value: empty.value }, data: { value: lease } });
     if (acquired.count !== 1) return 'Another collected run acquired the lease';
+    // Long copy/verify steps renew the lease (compare-and-swap); a lost lease aborts the work.
+    const renew = async () => {
+        const next = JSON.stringify({ token, expires: Date.now() + LEASE_MS });
+        const renewed = await prisma.systemSetting.updateMany({ where: { key: LOCK, value: lease }, data: { value: next } });
+        if (renewed.count !== 1) throw new CollectedError(409, 'Collected lease lost');
+        lease = next;
+    };
     try {
-        return policy?.enabled ? await acquire(policy) : 'No enabled reviewed policy';
+        return policy?.enabled ? await acquire(policy, renew) : 'No enabled reviewed policy';
     } finally {
         // One bounded publication pass after the acquisition work, inside the same lease.
-        if (publishing) await runPublicationTick().catch(() => 'Publication check stopped on an unexpected failure');
+        if (publishing) await runPublicationTick(renew).catch(() => 'Publication check stopped on an unexpected failure');
         await prisma.systemSetting.updateMany({ where: { key: LOCK, value: lease }, data: { value: '' } });
     }
 }
 
-async function acquire(policy: Policy) {
+async function acquire(policy: Policy, renew: () => Promise<void>) {
     try {
         const active = await prisma.collectedAcquisition.findMany({ where: { state: { in: ['SUBMITTING', 'DOWNLOADING', 'STAGED'] } }, orderBy: { createdAt: 'asc' } });
         if (active.length) {
@@ -118,6 +127,7 @@ async function acquire(policy: Policy) {
             if (!isAutomationKey(row.idempotencyKey)) return status('An existing staged transfer needs reconciliation before automation');
             const updated = row.state === 'STAGED' ? row : await reconcile(row);
             if (updated.state === 'STAGED') {
+                await renew(); // never inside the try: a lost lease must not mark the artifact failed
                 try { await validateIntent(updated); }
                 catch (error) {
                     if (!(error instanceof CollectedError) || error.status !== 409) throw error;

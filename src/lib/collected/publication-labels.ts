@@ -12,6 +12,7 @@ const WAIT: Record<string, string> = {
     ledger_conflict: 'the quiet arrivals list has a different entry', low_space: 'not enough free space',
     destination_unmapped: 'no library folder is set for this series', source_unavailable: 'the downloaded file is unavailable',
     destination_unwritable: 'the series folder is read-only', publish_unconfigured: 'the library folders are not configured',
+    copy_in_progress: 'a copy is still in progress',
 };
 const HOLD: Record<string, string> = {
     destination_conflict: 'a different file already uses this name', destination_unowned: 'the series folder is not managed by Avrana',

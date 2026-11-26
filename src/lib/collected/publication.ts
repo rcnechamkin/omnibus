@@ -84,7 +84,7 @@ export function eligibility(intent: Intent, publication?: Pick<Publication, 'app
     return 'ineligible' as const;
 }
 
-type Context = { root: string; prefix: string; catalog: Awaited<ReturnType<typeof loadCatalog>>; komga: KomgaConfig | null };
+type Context = { root: string; prefix: string; catalog: Awaited<ReturnType<typeof loadCatalog>>; komga: KomgaConfig | null; renew?: () => Promise<void> };
 async function context(): Promise<Context> {
     const root = await pfs.canonicalRoot(process.env.OMNIBUS_COLLECTED_PUBLISH_ROOT);
     const prefix = (process.env.OMNIBUS_COLLECTED_KOMGA_PATH_PREFIX || '').replace(/\/+$/, '');
@@ -200,8 +200,16 @@ async function detectExisting(plan: Plan): Promise<Existing> {
         const sha = await pfs.sha256File(file);
         return { kind: 'legacy', file, sha, verified: await proveLegacy(plan, file, sha, stat.size, marker) };
     }
-    if (marker.kind === 'absent') throw new Hold('destination_unowned');
+    if (marker.kind === 'absent' && !(await pfs.onlyOwnLeftovers(plan.seriesDir))) throw new Hold('destination_unowned');
     return { kind: 'none' };
+}
+
+// A partial younger than this may belong to a copy still running in an overlapping pass.
+export const PARTIAL_GRACE_MS = 15 * 60000;
+async function partialBlocked(partial: string): Promise<never> {
+    const age = await pfs.partialAge(partial);
+    if (age !== null && age < PARTIAL_GRACE_MS) throw new Wait('copy_in_progress');
+    throw new Hold('partial_retained');
 }
 
 const planFields = (plan: Plan) => ({ planHash: plan.planHash, sourcePath: plan.source, sourceSha256: plan.sha256, sizeBytes: plan.bytes,
@@ -256,21 +264,26 @@ async function stepLedgered(ctx: Context, pub: Publication, intent: Intent): Pro
         return { state: 'COPIED', data: { copiedAt: new Date() } };
     }
     await pfs.ensureDirectory(ctx.root, path.dirname(plan.seriesDir));
-    if (await pfs.ensureDirectory(ctx.root, plan.seriesDir)) {
+    const created = await pfs.ensureDirectory(ctx.root, plan.seriesDir);
+    // A folder we created but could not mark yet (crash or failed write) holds only our own
+    // leftovers; claim it. Any other content in an unmarked folder stays foreign.
+    if ((await pfs.readMarker(plan.seriesDir)).kind === 'absent') {
+        if (!created && !(await pfs.onlyOwnLeftovers(plan.seriesDir))) throw new Hold('destination_unowned');
         try { await pfs.writeMarker(plan.seriesDir, pfs.upgradeMarker({ kind: 'absent' })); } catch { throw new Wait('destination_unwritable'); }
     }
-    if ((await pfs.readMarker(plan.seriesDir)).kind === 'absent') throw new Hold('destination_unowned');
     const partial = path.join(plan.seriesDir, `.avrana-${plan.planHash}.partial`);
     const existing = await pfs.existingFile(plan.destination);
     if (existing) {
         // Resume after a crash once the final name exists: identical bytes are ours, never re-copied.
         if (existing.size !== plan.bytes || await pfs.sha256File(plan.destination) !== plan.sha256) throw new Hold('destination_conflict');
-        if (!(await pfs.releaseLinkedPartial(partial, plan.destination))) throw new Hold('partial_retained');
+        if (!(await pfs.releaseLinkedPartial(partial, plan.destination))) await partialBlocked(partial);
     } else {
-        if (await fs.lstat(partial).then(() => true, () => false)) throw new Hold('partial_retained');
+        if (await fs.lstat(partial).then(() => true, () => false)) await partialBlocked(partial);
         if (await pfs.freeBytes(plan.seriesDir) < plan.bytes + pfs.RESERVE_BYTES) throw new Wait('low_space');
         if (!(await registeredReceipt(plan.komgaSeriesPath))) throw new Wait('ledger_missing', 'PLANNED');
-        await pfs.copyToPartial(plan.source, partial, plan.sha256, plan.bytes);
+        await ctx.renew?.();
+        await pfs.copyToPartial(plan.source, partial, plan.sha256, plan.bytes, ctx.renew);
+        await ctx.renew?.();
         // The ledger is re-read and validated immediately before the archive gets its final name.
         let registered: string | null;
         try { registered = await registeredReceipt(plan.komgaSeriesPath); } catch (error) { throw error instanceof LedgerWait ? new Wait(error.reason, 'PLANNED') : error; }
@@ -340,11 +353,11 @@ async function save(pub: Publication, data: Record<string, unknown>): Promise<Pu
 
 const waitReasons = new Set(['low_space', 'source_unavailable']);
 /** Advance one journal entry through as many steps as it can take now (bounded). */
-export async function advancePublication(id: string, maxSteps = 8): Promise<Publication | null> {
+export async function advancePublication(id: string, maxSteps = 8, renew?: () => Promise<void>): Promise<Publication | null> {
     let pub = await prisma.collectedPublication.findUnique({ where: { id } });
     if (!pub) return null;
     let ctx: Context;
-    try { ctx = await context(); }
+    try { ctx = { ...await context(), renew }; }
     catch { return save(pub, { state: 'WAITING', waitReason: 'publish_unconfigured', resumeState: pub.state === 'WAITING' ? pub.resumeState : pub.state, attempts: { increment: 1 } }); }
     const intent = pub.acquisitionId ? await prisma.collectedAcquisition.findUnique({ where: { id: pub.acquisitionId } }) : null;
     for (let i = 0; i < maxSteps && pub; i++) {
@@ -409,7 +422,8 @@ async function journalEligible(ctx: Context) {
 }
 
 /** One bounded publication pass, run inside the COLLECTED_RECONCILE lease after acquisition work. */
-export async function runPublicationTick(): Promise<string> {
+/** renew: extends the caller's lease; called before, during and after a copy. A lost lease aborts. */
+export async function runPublicationTick(renew?: () => Promise<void>): Promise<string> {
     if (!publicationSwitch()) return 'Publication switched off';
     const policy = await readPublicationPolicy();
     if (!policy?.enabled) return status('Publication paused');
@@ -420,7 +434,7 @@ export async function runPublicationTick(): Promise<string> {
     const runnable = open.filter(p => !(p.state === 'WAITING' && p.waitReason === 'komga_unconfigured' && !ctx.komga));
     const next = runnable.find(p => p.state !== 'WAITING') || runnable[0];
     if (!next) return status(open.length ? 'Published files are waiting for Komga' : 'Nothing to publish');
-    const result = await advancePublication(next.id);
+    const result = await advancePublication(next.id, 8, renew);
     const label = result ? (result.state === 'WAITING' ? `waiting (${result.waitReason})` : result.state === 'HELD' ? `held (${result.holdReason})` : result.state.toLowerCase()) : 'changed concurrently';
     return status(`Volume ${next.itemId}: publication ${label}`);
 }
@@ -446,15 +460,19 @@ export async function approveIdentity(intent: Intent, approver: string, note: un
     if (stat.size !== receipt.bytes || await pfs.sha256File(archive) !== receipt.sha256) throw new CollectedError(409, 'The downloaded archive changed after its checks; check it again before approving');
     const existing = await prisma.collectedPublication.findUnique({ where: { acquisitionId: intent.id } });
     if (existing?.approvedBy && existing.approvedSha256 === receipt.sha256) return existing;
-    if (existing && existing.state !== 'PLANNED') throw new CollectedError(409, 'A publication is already recorded for this edition');
+    const stale = existing?.state === 'HELD' && existing.holdReason === 'approval_stale';
+    if (existing && existing.state !== 'PLANNED' && !stale) throw new CollectedError(409, 'A publication is already recorded for this edition');
     const target = targetOf(intent);
     const catalog = await loadCatalog();
     const key = Object.entries(catalog.editions).find(([, t]) => t.itemId === target.itemId && t.revision === target.revision)?.[0] || target.itemId;
     const approval = { approvedBy: approver, approvedAt: new Date(), approvalNote: text, approvedSha256: receipt.sha256 };
+    // Re-approval of a stale approval restarts planning for the newly hashed file; nothing was
+    // copied under the old approval (approval_stale is only raised before the ledger step).
+    const restart = stale ? { state: 'PLANNED', holdReason: null, resumeState: null, waitReason: null, planHash: null, lastError: null } : {};
     const row = existing
-        ? await prisma.collectedPublication.update({ where: { id: existing.id }, data: approval })
+        ? await prisma.collectedPublication.update({ where: { id: existing.id }, data: { ...approval, ...restart } })
         : await prisma.collectedPublication.create({ data: { acquisitionId: intent.id, editionKey: key, itemId: target.itemId, revision: target.revision, state: 'PLANNED', ...approval } });
     await prisma.auditLog.create({ data: { userId: approver, action: 'COLLECTED_IDENTITY_APPROVED',
-        details: JSON.stringify({ acquisitionId: intent.id, itemId: target.itemId, sha256: receipt.sha256, coverageVerified: false }) } });
+        details: JSON.stringify({ acquisitionId: intent.id, itemId: target.itemId, sha256: receipt.sha256, coverageVerified: false, reapproval: stale }) } });
     return row;
 }

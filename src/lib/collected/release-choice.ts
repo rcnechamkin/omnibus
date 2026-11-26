@@ -1,12 +1,12 @@
 import type { Pilot } from './pilots';
-import { candidateMatches } from './screen';
+import { candidateMatches, hasEditionMarker } from './screen';
 
 // Deterministic, conservative choice among several screened releases of ONE product.
 // Chooses only when every candidate passes the screen and all share the same core title,
 // volume marker and year. Preference: cbz, then cbr, then unknown format; then the larger size,
 // provided the sizes are within a sane spread; then title order as a stable tie-break.
 export type Observed = { id: string; title: string; size: number };
-export type ReviewReason = 'no_release' | 'screen_failed' | 'year_missing' | 'different_products' | 'size_spread';
+export type ReviewReason = 'no_release' | 'edition_marker' | 'screen_failed' | 'year_missing' | 'different_products' | 'size_spread';
 export type Choice = { choice: Observed; reason: string; format: 'cbz' | 'cbr' | 'unknown'; count: number } | { choice: null; reason: ReviewReason; count: number };
 export const MAX_SIZE_SPREAD = 3;
 
@@ -27,6 +27,8 @@ const rank = { cbz: 0, cbr: 1, unknown: 2 } as const;
 export function chooseRelease(target: Pilot, candidates: Observed[]): Choice {
     const count = candidates.length;
     if (!count) return { choice: null, reason: 'no_release', count };
+    // Never choose across deluxe/hardcover/oversized/omnibus-style products, even in brackets.
+    if (candidates.some(c => hasEditionMarker(c.title))) return { choice: null, reason: 'edition_marker', count };
     const facts = candidates.map(c => ({ c, ...releaseFacts(c.title) }));
     if (facts.some(f => !candidateMatches(target, f.c.title) || !Number.isSafeInteger(f.c.size) || f.c.size <= 0)) return { choice: null, reason: 'screen_failed', count };
     if (facts.some(f => !f.year || !f.volume)) return { choice: null, reason: 'year_missing', count };
@@ -40,6 +42,7 @@ export function chooseRelease(target: Pilot, candidates: Observed[]): Choice {
 
 export const REVIEW_REASON_WORDS: Record<ReviewReason, string> = {
     no_release: 'No matching release was found',
+    edition_marker: 'Some releases are a deluxe, hardcover or other special edition',
     screen_failed: 'Some releases do not clearly match this volume',
     year_missing: 'Releases do not state one clear year',
     different_products: 'Releases look like different editions',

@@ -95,13 +95,12 @@ export async function inspectCbz(file: string, target: Pilot) {
         metadata: meta, identityVerified, coverageVerified: false, requiresContentReview: true, retirement: 'disabled', publication: 'not_requested' };
 }
 
-export async function validateIntent(row: Awaited<ReturnType<typeof prisma.collectedAcquisition.findUnique>> & {}) {
-    const retry = row.state === 'FAILED' && row.stagedPath && row.receiptJson && JSON.parse(row.receiptJson).validationError;
-    if (row.state !== 'STAGED' && !retry) throw new CollectedError(409, 'Only a staged artifact or retained validation failure can be checked');
+// The single collected archive inside a staged job, re-resolved inside the stage root.
+export async function locateStagedArchive(staged: string) {
     const libraries = await prisma.library.findMany({ select: { path: true } });
     if (!libraries.length) throw new CollectedError(503, 'Library boundaries must be configured');
     const root = await stageRoot(process.env.OMNIBUS_COLLECTED_STAGE_ROOT, [...libraries.map(l => l.path), WATCHED_DIR, UNMATCHED_DIR]);
-    const folder = await stagedPath(root, row.stagedPath!);
+    const folder = await stagedPath(root, staged);
     const candidates: string[] = [];
     let retainedTransportArchives = 0;
     let visited = 0;
@@ -120,6 +119,14 @@ export async function validateIntent(row: Awaited<ReturnType<typeof prisma.colle
     };
     if ((await fs.stat(folder)).isDirectory()) await walk(folder, 0); else candidates.push(folder);
     if (candidates.length !== 1) throw new CollectedError(409, 'Expected one collected archive, not a pack or ambiguous payload');
+    return { root, archive: candidates[0], retainedTransportArchives };
+}
+
+export async function validateIntent(row: Awaited<ReturnType<typeof prisma.collectedAcquisition.findUnique>> & {}) {
+    const retry = row.state === 'FAILED' && row.stagedPath && row.receiptJson && JSON.parse(row.receiptJson).validationError;
+    if (row.state !== 'STAGED' && !retry) throw new CollectedError(409, 'Only a staged artifact or retained validation failure can be checked');
+    const { archive, retainedTransportArchives } = await locateStagedArchive(row.stagedPath!);
+    const candidates = [archive];
     const inspect = path.extname(candidates[0]).toLowerCase() === '.cbr' ? (await import('./cbr')).inspectCbr : inspectCbz;
     const receipt = { ...await inspect(candidates[0], JSON.parse(row.targetJson) as Pilot), retainedTransportArchives };
     const updated = await prisma.collectedAcquisition.updateMany({ where: { id: row.id, state: row.state, updatedAt: row.updatedAt },

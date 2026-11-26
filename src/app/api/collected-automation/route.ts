@@ -5,6 +5,7 @@ import { loadCatalog } from '@/lib/collected/catalogs';
 import { configureAutomation, readAutomationPolicy } from '@/lib/collected/automation';
 import { assertCollectedOrigin } from '@/lib/collected/origin';
 import { CollectedError } from '@/lib/collected/pilots';
+import { configurePublication, publicationMode, publicationSwitch } from '@/lib/collected/publication';
 
 export const dynamic = 'force-dynamic';
 async function admin(request: NextRequest) {
@@ -30,7 +31,7 @@ export async function GET(request: NextRequest) {
             run: catalog.runs.length === 1 ? catalog.runs[0].title : `${catalog.runs.length} reviewed completed runs`, editions: Object.keys(catalog.editions).length, issues: catalog.runs.reduce((n,r) => n + r.requiredMainNumbers.length,0),
             manifestSha256: catalog.fingerprint, lastStatus: last?.value ? JSON.parse(last.value) : null,
             workerEnabled: process.env.OMNIBUS_COLLECTED_AUTOMATION === 'on', transfersEnabled: process.env.OMNIBUS_COLLECTED_TRANSFERS === 'on',
-            publication: 'not_implemented', retirement: 'disabled' });
+            publication: publicationSwitch() ? await publicationMode() : 'not_implemented', publicationSwitch: publicationSwitch(), retirement: 'disabled' });
     } catch (error) { return failure(error); }
 }
 export async function POST(request: NextRequest) {
@@ -49,6 +50,10 @@ export async function POST(request: NextRequest) {
             const { omnibusQueue } = await import('@/lib/queue');
             await omnibusQueue.add('COLLECTED_RECONCILE', { type: 'COLLECTED_RECONCILE' }, { jobId: 'collected-check-' + Math.floor(Date.now() / 60000), attempts: 1 });
             return NextResponse.json({ queued: true });
+        }
+        if (body.operation === 'publication') {
+            const saved = await configurePublication(user.id, body.enabled);
+            return NextResponse.json({ publication: saved.enabled ? 'automatic' : 'paused' });
         }
         const policy = await configureAutomation(user.id, body.enabled, body.authorizedSource, body.maxPerDay);
         return NextResponse.json({ enabled: policy.enabled, maxPerDay: policy.maxPerDay, scope: policy.scope, manifestSha256: policy.manifestSha256 });

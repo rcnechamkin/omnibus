@@ -90,6 +90,56 @@ model CollectedAcquisition {
   @@index([userId, state])
 }
 
+// Publication journal for one collected edition (Avrana). Additive and default-off behind
+// OMNIBUS_COLLECTED_PUBLICATION. acquisitionId is a plain unique id, not a cascading relation,
+// so the journal survives any intent cleanup and an adopted hand-made publication can exist
+// without an intent. Originals are never referenced here; nothing in this lane deletes files.
+model CollectedPublication {
+  id                 String    @id @default(cuid())
+  acquisitionId      String?   @unique
+  adoptedFrom        String?
+  editionKey         String
+  itemId             String
+  revision           Int
+  state              String    @default("PLANNED")
+  waitReason         String?
+  resumeState        String?
+  holdReason         String?
+  adoption           String?
+  planHash           String?
+  sourcePath         String?
+  sourceSha256       String?
+  sizeBytes          Float?
+  destinationPath    String?
+  destinationSha256  String?
+  seriesRelativePath String?
+  komgaSeriesPath    String?
+  komgaBookPath      String?
+  quietReceiptId     String?
+  komgaSeriesId      String?
+  komgaBookId        String?
+  attempts           Int       @default(0)
+  copyAttempts       Int       @default(0)
+  indexAttempts      Int       @default(0)
+  lastError          String?
+  plannedAt          DateTime?
+  ledgeredAt         DateTime?
+  copiedAt           DateTime?
+  indexRequestedAt   DateTime?
+  indexedAt          DateTime?
+  metadataAppliedAt  DateTime?
+  publishedAt        DateTime?
+  approvedBy         String?
+  approvedAt         DateTime?
+  approvalNote       String?
+  approvedSha256     String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([state])
+  @@index([itemId, revision])
+}
+
 model ApiKey {
   id          String    @id @default(cuid())
   name        String

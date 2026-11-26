@@ -13,5 +13,6 @@ export default async function CollectedAcquisitionsPage() {
     if (!id) redirect('/login');
     const user = await prisma.user.findUnique({ where: { id }, select: { role: true, canRequest: true } });
     if (!user) redirect('/login');
-    return <Review admin={user.role === 'ADMIN'} canRequest={user.role === 'ADMIN' || user.canRequest} />;
+    return <Review admin={user.role === 'ADMIN'} canRequest={user.role === 'ADMIN' || user.canRequest}
+        publication={process.env.OMNIBUS_COLLECTED_PUBLICATION === 'on'} />;
 }

@@ -92,6 +92,25 @@ describe('completed-run scheduled staging', () => {
         expect(await runCollectedAutomation()).not.toMatch(/private request/);
         expect(mocks.settings.has('collected_automation_search_' + Object.values(registry.editions)[1].itemId)).toBe(true);
     });
+    it('chooses the cbz among copies of the same product, records why, and still submits once', async () => {
+        mocks.discover.mockResolvedValueOnce({ id: 'intent', state: 'REVIEW', candidatesJson: JSON.stringify([
+            { id: 'cbr', title: 'Invincible v01 - Family Matters (2003) (Digital).cbr', size: 1000 },
+            { id: 'cbz', title: 'Invincible v01 - Family Matters (2003) (Digital) (Other).cbz', size: 900 }]) });
+        expect(await runCollectedAutomation()).toMatch(/submitted once/);
+        expect(mocks.select).toHaveBeenCalledWith(expect.anything(), 'cbz');
+        expect(mocks.submit).toHaveBeenCalledTimes(1);
+        const itemId = Object.values(registry.editions)[0].itemId;
+        expect(JSON.parse(mocks.settings.get('collected_automation_review_' + itemId)!)).toMatchObject({ decision: 'chosen', reason: 'cbz preferred, largest of 2 matching releases', count: 2 });
+    });
+    it('keeps review and records the reason when releases look like different editions', async () => {
+        mocks.discover.mockResolvedValueOnce({ id: 'intent', state: 'REVIEW', candidatesJson: JSON.stringify([
+            { id: 'a', title: 'Invincible v01 - Family Matters (2003) (Digital).cbz', size: 1000 },
+            { id: 'b', title: 'Invincible v01 - Family Matters (2014) (Digital).cbz', size: 1000 }]) });
+        expect(await runCollectedAutomation()).toMatch(/multiple releases need review/);
+        expect(mocks.select).not.toHaveBeenCalled(); expect(mocks.submit).not.toHaveBeenCalled();
+        const itemId = Object.values(registry.editions)[0].itemId;
+        expect(JSON.parse(mocks.settings.get('collected_automation_review_' + itemId)!)).toMatchObject({ decision: 'review', reason: 'different_products' });
+    });
     it('checks authorization again after discovery before submitting', async () => {
         mocks.discover.mockImplementationOnce(async () => {
             const key = 'collected_automation_policy_v1'; const policy = JSON.parse(mocks.settings.get(key)!);

@@ -1,19 +1,22 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { acquisitionHoldWords, publicationWords, type PublicationSummary } from '@/lib/collected/publication-labels';
 
 type Candidate = { id: string; title: string; size: number };
 type Intent = { id: string; state: string; target: { title: string; source: string; numbers: string[] };
     candidates: Candidate[]; selection: Candidate | null;
-    receipt: { pages: number; sha256: string; identityVerified: boolean; validationError?: string } | null };
+    receipt: { pages: number; sha256: string; identityVerified: boolean; validationError?: string; metadata?: unknown } | null;
+    publicationState?: PublicationSummary | null };
 
-export default function Review({ admin, canRequest }: { admin: boolean; canRequest: boolean }) {
+export default function Review({ admin, canRequest, publication = false }: { admin: boolean; canRequest: boolean; publication?: boolean }) {
     const [items, setItems] = useState<Intent[]>([]);
     const [pilot, setPilot] = useState('absolute-batman-the-zoo');
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState('');
     const [authorized, setAuthorized] = useState<Record<string, boolean>>({});
     const [focused, setFocused] = useState(false);
+    const [notes, setNotes] = useState<Record<string, string>>({});
     const read = async () => {
         const id = new URLSearchParams(window.location.search).get('id');
         setFocused(Boolean(id));
@@ -77,6 +80,15 @@ export default function Review({ admin, canRequest }: { admin: boolean; canReque
                 <p>Archive check: {item.receipt.validationError}</p>
                 <button className={button} disabled={busy} onClick={() => void run(() => action({ operation: 'validate', id: item.id }))}>Retry archive checks</button>
             </>}
+            {item.state === 'HELD' && item.receipt && !item.receipt.identityVerified && <p>Held because {acquisitionHoldWords(item.receipt)}.</p>}
+            {publication && (() => { const words = publicationWords({ intentState: item.state, summary: item.publicationState || null, switchOn: true }); return words && <p>Publication: {words}</p>; })()}
+            {publication && admin && item.state === 'HELD' && item.receipt && !item.receipt.identityVerified && !item.publicationState && <div className="space-y-3">
+                <p>Check the cover and the collected stories yourself. Approving lets Avrana publish this exact file. It does not mark issue coverage as verified.</p>
+                <label className="block">Approval note <input className="w-full rounded border bg-background p-2" maxLength={280} value={notes[item.id] || ''}
+                    onChange={event => setNotes({ ...notes, [item.id]: event.target.value })} placeholder="What you checked" /></label>
+                <button className={button} disabled={busy || (notes[item.id] || '').trim().length < 3}
+                    onClick={() => void run(() => action({ operation: 'approveIdentity', id: item.id, note: notes[item.id] }))}>Approve identity</button>
+            </div>}
             {item.receipt && <p>{item.receipt.pages} pages decoded. Edition identity {item.receipt.identityVerified ? 'matches the collected catalog item' : 'needs review'}. This does not yet establish complete issue coverage.</p>}
         </article>)}
     </main>;

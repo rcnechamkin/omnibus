@@ -1,7 +1,8 @@
 'use client';
 import { useEffect, useState } from 'react';
 type State = { enabled: boolean; maxPerDay: number; run: string; editions: number; issues: number;
-    lastStatus: { observedAt: string; message: string } | null; workerEnabled: boolean; transfersEnabled: boolean };
+    lastStatus: { observedAt: string; message: string } | null; workerEnabled: boolean; transfersEnabled: boolean;
+    publication?: string; publicationSwitch?: boolean };
 export default function Automation() {
     const [state, setState] = useState<State | null>(null);
     const [limit, setLimit] = useState(1);
@@ -24,6 +25,15 @@ export default function Automation() {
         } catch (e) { setMessage(e instanceof Error ? e.message : 'Automation update failed'); }
         finally { setBusy(false); }
     }
+    async function savePublication(enabled: boolean) {
+        setBusy(true); setMessage('');
+        try {
+            const response = await fetch('/api/collected-automation', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operation: 'publication', enabled }) });
+            const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Could not save publishing');
+            await read();
+        } catch (e) { setMessage(e instanceof Error ? e.message : 'Publishing update failed'); }
+        finally { setBusy(false); }
+    }
     async function runNow() {
         setBusy(true); setMessage('');
         try {
@@ -42,7 +52,7 @@ export default function Automation() {
             <h2 className="text-xl font-semibold">{state.run}</h2>
             <p>{state.editions} volumes cover the {state.issues}-issue main run in the reviewed catalog map. Downloaded contents still require validation.</p>
             <p>Policy: {state.enabled ? 'Enabled' : 'Disabled'} Â· Worker: {state.workerEnabled ? 'Enabled' : 'Disabled'} Â· Transfers: {state.transfersEnabled ? 'Enabled' : 'Disabled'}</p>
-            <p>Downloads go to the review area. Publication to Komga and retirement of originals are disabled. Only reviewed catalog runs are eligible; ambiguous candidates stay under review.</p>
+            <p>Downloads go to the review area. {state.publicationSwitch ? 'Retirement of originals is disabled.' : 'Publication to Komga and retirement of originals are disabled.'} Only reviewed catalog runs are eligible; ambiguous candidates stay under review.</p>
             <label className="block">Maximum new volumes per day <select className="rounded border bg-background p-2" value={limit} onChange={e => setLimit(Number(e.target.value))}>
                 {[1, 3, 5, 10, 25].map(n => <option key={n} value={n}>{n}</option>)}
             </select></label>
@@ -53,6 +63,12 @@ export default function Automation() {
                 <button className={button} disabled={busy || !state.enabled || !state.workerEnabled} onClick={() => void runNow()}>Run check now</button>
                 <button className={button} disabled={busy} onClick={() => void read().catch(e => setMessage(e.message))}>Refresh status</button></div>
             {state.lastStatus && <p>Last check: {state.lastStatus.message}</p>}
+            {state.publicationSwitch && <section className="space-y-3 rounded-xl border p-5">
+                <h2 className="text-xl font-semibold">Publishing to Komga</h2>
+                <p>Publishing is {state.publication === 'automatic' ? 'on' : 'paused'}. Checked volumes with matching edition details are copied into their series folder and shown in Komga quietly. Held volumes need an identity approval first. Original issues and downloads are never moved or deleted.</p>
+                <div className="flex flex-wrap gap-3"><button className={button} disabled={busy || state.publication === 'automatic'} onClick={() => void savePublication(true)}>Turn on publishing</button>
+                    <button className={button} disabled={busy || state.publication !== 'automatic'} onClick={() => void savePublication(false)}>Pause publishing</button></div>
+            </section>}
         </>}
         <p role="status">{busy ? 'Savingâ€¦' : message}</p>
         <a className="underline" href="/collected-acquisitions">Review collected downloads</a>

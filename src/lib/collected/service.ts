@@ -8,6 +8,7 @@ import { CollectedError, pilot, type Pilot } from './pilots';
 import { loadCatalog } from './catalogs';
 import { stageRoot, stagedPath } from './paths';
 import { checkSabStage, observeSab } from './sab';
+import { candidateMatches } from './screen';
 import axios from 'axios';
 
 type Row = Awaited<ReturnType<typeof prisma.collectedAcquisition.findUnique>> & {};
@@ -43,15 +44,7 @@ export async function ownedIntent(id: unknown, userId: string, admin: boolean) {
     return row;
 }
 
-export function candidateMatches(target: Pilot, title: string): boolean {
-    const normalize = (value: string) => value.toLowerCase().replace(/['â€™]/g, '').replace(/\bpart\s+one\b/g, 'part 1').replace(/\bpart\s+two\b/g, 'part 2').replace(/[^a-z0-9]+/g, ' ');
-    const normalized = normalize(title);
-    const words = normalize(target.query).split(' ').filter(w => w && !['the', 'into'].includes(w));
-    if (!/^[1-9]\d{0,2}$/.test(target.number)) return false;
-    const volume = new RegExp('\\b(?:v|vol\\.?|volume)\\s*0*' + target.number + '\\b(?!\\.\\d)', 'i');
-    return words.every(w => normalized.split(' ').includes(w)) && volume.test(title) &&
-        !/\b(?:annual|pack|singles|complete run|new edition|compendium|omnibus|ultimate collection|complete library)\b/i.test(normalized);
-}
+export { candidateMatches } from './screen';
 
 export async function discover(row: Row) {
     if (row.state !== 'REVIEW') throw new CollectedError(409, 'Only an unselected intent can search');

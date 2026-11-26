@@ -29,4 +29,22 @@ describe('acquisition monitor semantics',()=>{
         expect(safeMessage('failure https://example.test/?api_key=private-test')).not.toContain('private-test');
         expect(safeMessage('Volume 5: submitted once to isolated staging; originals retained')).toContain('Volume 5');
     });
+    it('shows publication in plain words only when the publication switch is on',()=>{
+        const off=fixture(); expect(off.runs[0].editions[0]).toMatchObject({publication:null,heldReason:'the archive has no edition details inside'});
+        const base={runs:[baseline],rows:[row],policy:null,workerEnabled:true,transfersEnabled:true,quietSeries:null,lastCheck:null,activity:[],now};
+        const waiting=buildDashboard({...base,publicationMode:'automatic'});
+        expect(waiting.publication).toBe('automatic'); expect(waiting.runs[0].editions[0].publication).toBe('Waiting for a review');
+        const held=buildDashboard({...base,publicationMode:'automatic',publications:[{acquisitionId:'observation-1',state:'WAITING',waitReason:'komga_unconfigured',holdReason:null,adoption:'copied',approvedAt:null}],
+            publicationCheck:{observedAt:now.toISOString(),message:'Volume 269285: publication waiting (komga_unconfigured)'}});
+        expect(held.runs[0].editions[0].publication).toBe('Waiting: Komga is not connected yet');
+        expect(held.publicationCheck.message).toBe('Volume 269285: publication waiting (komga_unconfigured)');
+        expect(buildDashboard({...base,publicationMode:'automatic',publicationCheck:{message:'raw /data/library/secret'}}).publicationCheck.message).toBe('Publication check recorded');
+        expect(JSON.stringify(held)).not.toMatch(new RegExp('[' + String.fromCharCode(0x2013, 0x2014) + ']'));
+    });
+    it('explains why automation kept several releases for review',()=>{
+        const review={...row,state:'REVIEW',candidatesJson:JSON.stringify([{id:'a'},{id:'b'}])};
+        const data=buildDashboard({runs:[baseline],rows:[review],policy:null,workerEnabled:false,transfersEnabled:false,quietSeries:null,lastCheck:null,activity:[],now,
+            reviews:{[target.itemId]:{decision:'review',reason:'different_products'}}});
+        expect(data.runs[0].editions[0].reviewReason).toBe('Releases look like different editions');
+    });
 });

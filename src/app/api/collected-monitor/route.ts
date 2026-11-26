@@ -5,6 +5,8 @@ import path from 'node:path';
 import { prisma } from '@/lib/db';
 import { loadCatalog } from '@/lib/collected/catalogs';
 import { readAutomationPolicy } from '@/lib/collected/automation';
+import { REVIEW_KEY_PREFIX } from '@/lib/collected/release-choice';
+import { publicationMode, publicationSummary, publicationSwitch } from '@/lib/collected/publication';
 import { buildDashboard } from '@/lib/collected/dashboard';
 import { CollectedError } from '@/lib/collected/pilots';
 
@@ -27,6 +29,19 @@ async function quietCount() {
     } catch { return null; }
 }
 
+async function publicationExtras() {
+    const [mode, publications, check, reviews] = await Promise.all([publicationMode(),
+        prisma.collectedPublication.findMany({ take: 2000, orderBy: { createdAt: 'desc' },
+            select: { acquisitionId: true, state: true, waitReason: true, holdReason: true, adoption: true, approvedAt: true } }),
+        prisma.systemSetting.findUnique({ where: { key: 'collected_publication_status_v1' } }),
+        prisma.systemSetting.findMany({ where: { key: { startsWith: REVIEW_KEY_PREFIX } }, take: 500 })]);
+    let publicationCheck = null; try { publicationCheck = check ? JSON.parse(check.value) : null; } catch { /* unknown */ }
+    const reviewMap: Record<string, { decision?: unknown; reason?: unknown }> = {};
+    for (const r of reviews) { try { reviewMap[r.key.slice(REVIEW_KEY_PREFIX.length)] = JSON.parse(r.value); } catch { /* ignore */ } }
+    return { publicationMode: mode, publicationCheck, reviews: reviewMap,
+        publications: publications.map(p => ({ acquisitionId: p.acquisitionId, ...publicationSummary(p)! })) };
+}
+
 export async function GET(request: NextRequest) {
     try {
         if (process.env.OMNIBUS_COLLECTED_ACQUISITIONS !== 'on') throw new CollectedError(404, 'Not found');
@@ -42,7 +57,10 @@ export async function GET(request: NextRequest) {
                 select: { id: true, status: true, message: true, createdAt: true, durationMs: true } }), quietCount()]);
         if (rows.length > 2000) throw new CollectedError(503, 'Monitoring history exceeds this view; pagination is required');
         let lastCheck = null; try { lastCheck = last ? JSON.parse(last.value) : null; } catch { /* unknown heartbeat */ }
-        return NextResponse.json(buildDashboard({ runs: catalog.runs, rows, policy, lastCheck, activity, quietSeries,
+        // The publication journal is only read while its switch is on, so a server without the
+        // new table behaves exactly as before.
+        const extras = publicationSwitch() ? await publicationExtras() : {};
+        return NextResponse.json(buildDashboard({ runs: catalog.runs, rows, policy, lastCheck, activity, quietSeries, ...extras,
             workerEnabled: process.env.OMNIBUS_COLLECTED_AUTOMATION === 'on', transfersEnabled: process.env.OMNIBUS_COLLECTED_TRANSFERS === 'on' }),
             { headers: { 'Cache-Control': 'private, no-store' } });
     } catch (error) { return NextResponse.json({ error: error instanceof CollectedError ? error.message : 'Monitoring is temporarily unavailable' },

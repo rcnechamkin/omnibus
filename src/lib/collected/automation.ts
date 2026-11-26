@@ -6,6 +6,8 @@ import { CollectedError } from './pilots';
 import { changeSelection, createIntent, discover, reconcile, selectCandidate, submit } from './service';
 import { validateIntent } from './validate';
 import { verifyOriginal } from './originals';
+import { chooseRelease, REVIEW_KEY_PREFIX } from './release-choice';
+import { publicationActive, runPublicationTick } from './publication';
 
 const KEY = 'collected_automation_policy_v1';
 const LOCK = 'collected_automation_lease_v1';
@@ -70,6 +72,13 @@ async function currentGrant(policy: Policy) {
     if (!latest?.enabled || JSON.stringify(latest) !== JSON.stringify(policy) || owner?.role !== 'ADMIN') throw new CollectedError(409, 'Automation authorization changed; no new submission');
 }
 
+// Why the scheduler did or did not choose among several releases; shown in the monitor.
+
+async function recordReview(itemId: string, decision: 'chosen' | 'review', reason: string, count: number) {
+    const key = REVIEW_KEY_PREFIX + itemId, value = JSON.stringify({ decision, reason, count, observedAt: new Date().toISOString() });
+    await prisma.systemSetting.upsert({ where: { key }, create: { key, value }, update: { value } });
+}
+
 async function status(message: string) {
     const value = JSON.stringify({ observedAt: new Date().toISOString(), message });
     await prisma.systemSetting.upsert({ where: { key: 'collected_automation_status_v1' }, create: { key: 'collected_automation_status_v1', value }, update: { value } });
@@ -81,8 +90,10 @@ async function status(message: string) {
 export async function runCollectedAutomation() {
     if (process.env.OMNIBUS_COLLECTED_AUTOMATION !== 'on' || process.env.OMNIBUS_COLLECTED_ACQUISITIONS !== 'on') return 'Automation disabled';
     const policy = await readAutomationPolicy();
-    if (!policy?.enabled) return 'No enabled reviewed policy';
-    await currentGrant(policy);
+    // Publication has its own switch and saved toggle; it may run while acquisition is paused.
+    const publishing = await publicationActive();
+    if (!policy?.enabled && !publishing) return 'No enabled reviewed policy';
+    if (policy?.enabled) await currentGrant(policy);
     const empty = await prisma.systemSetting.upsert({ where: { key: LOCK }, create: { key: LOCK, value: '' }, update: {} });
     let prior: { expires?: number } = {};
     try { prior = JSON.parse(empty.value || '{}'); } catch { return status('Invalid lease; operator review required'); }
@@ -90,6 +101,16 @@ export async function runCollectedAutomation() {
     const lease = JSON.stringify({ token: crypto.randomUUID(), expires: Date.now() + 10 * 60000 });
     const acquired = await prisma.systemSetting.updateMany({ where: { key: LOCK, value: empty.value }, data: { value: lease } });
     if (acquired.count !== 1) return 'Another collected run acquired the lease';
+    try {
+        return policy?.enabled ? await acquire(policy) : 'No enabled reviewed policy';
+    } finally {
+        // One bounded publication pass after the acquisition work, inside the same lease.
+        if (publishing) await runPublicationTick().catch(() => 'Publication check stopped on an unexpected failure');
+        await prisma.systemSetting.updateMany({ where: { key: LOCK, value: lease }, data: { value: '' } });
+    }
+}
+
+async function acquire(policy: Policy) {
     try {
         const active = await prisma.collectedAcquisition.findMany({ where: { state: { in: ['SUBMITTING', 'DOWNLOADING', 'STAGED'] } }, orderBy: { createdAt: 'asc' } });
         if (active.length) {
@@ -129,8 +150,18 @@ export async function runCollectedAutomation() {
                 row = await discover(row);
                 const candidates = JSON.parse(row.candidatesJson) as { id: string; title: string; size: number }[];
                 const unique = new Map(candidates.map(c => [c.title.trim().toLowerCase() + ':' + c.size, c]));
-                if (unique.size !== 1) return status(`Volume ${target.number}: ${unique.size ? 'multiple releases need review' : 'no matching release; retry after one day'}`);
-                row = await selectCandidate(row, [...unique.values()][0].id);
+                if (!unique.size) return status(`Volume ${target.number}: no matching release; retry after one day`);
+                let chosen = [...unique.values()][0];
+                if (unique.size > 1) {
+                    // Several screened releases: choose only between copies of the same product.
+                    const decision = chooseRelease(target, [...unique.values()]);
+                    await recordReview(target.itemId, decision.choice ? 'chosen' : 'review', decision.reason, decision.count);
+                    if (!decision.choice) return status(`Volume ${target.number}: multiple releases need review`);
+                    chosen = decision.choice;
+                    await prisma.auditLog.create({ data: { userId: policy.approvedBy, action: 'COLLECTED_AUTOMATION_RELEASE_CHOSEN',
+                        details: JSON.stringify({ itemId: target.itemId, revision: target.revision, title: chosen.title, size: chosen.size, reason: decision.reason, candidates: decision.count }) } });
+                }
+                row = await selectCandidate(row, chosen.id);
             }
             const run = catalog.runs.find(r => r.parentId === target.parentId);
             if (!run) throw new CollectedError(409, "Reviewed run is unavailable");
@@ -146,7 +177,5 @@ export async function runCollectedAutomation() {
         return status('Reviewed editions are acquired, held, or waiting for their next search window');
     } catch (error) {
         return status(error instanceof CollectedError ? error.message : 'Automation check stopped on an unexpected operation failure; inspect the intent');
-    } finally {
-        await prisma.systemSetting.updateMany({ where: { key: LOCK, value: lease }, data: { value: '' } });
     }
 }

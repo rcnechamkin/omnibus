@@ -8,6 +8,8 @@ vi.mock('@/lib/db', () => ({ prisma: { user: { findUnique: mocks.user }, collect
 vi.mock('@/lib/collected/service', () => ({ createIntent: mocks.create, ownedIntent: mocks.owned, publicIntent: (row: unknown) => row, submit: mocks.submit,
     discover: vi.fn(), selectCandidate: vi.fn(), changeSelection: vi.fn(), reconcile: vi.fn() }));
 vi.mock('@/lib/collected/validate', () => ({ validateIntent: vi.fn() }));
+const approve = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/collected/publication', () => ({ approveIdentity: approve, publicationSummary: () => null, publicationSwitch: () => process.env.OMNIBUS_COLLECTED_PUBLICATION === 'on' }));
 import { GET, POST } from '@/app/api/collected-acquisitions/route';
 import { CollectedError } from '@/lib/collected/pilots';
 
@@ -92,5 +94,16 @@ describe('collected acquisition access and approval boundary', () => {
         }));
         expect(response.status).toBe(200);
         expect(mocks.submit).toHaveBeenCalledWith(expect.objectContaining({ id: 'intent' }), 'admin', true);
+    });
+    it('allows identity approval only for a session administrator, never a member or an on-behalf key', async () => {
+        const body = { operation: 'approveIdentity', id: 'intent', note: 'checked cover' };
+        expect((await POST(request(body))).status).toBe(403);
+        mocks.token.mockResolvedValue({ id: 'admin', role: 'ADMIN' }); mocks.behalf.mockResolvedValue({ id: 'member' });
+        expect((await POST(request(body, { 'x-api-key': 'test-only', 'x-omnibus-user': 'member' }))).status).toBe(403);
+        expect(approve).not.toHaveBeenCalled();
+        mocks.user.mockResolvedValue({ id: 'admin', role: 'ADMIN', canRequest: true });
+        approve.mockResolvedValue({});
+        expect((await POST(request(body))).status).toBe(200);
+        expect(approve).toHaveBeenCalledWith(expect.objectContaining({ id: 'intent' }), 'admin', 'checked cover');
     });
 });

@@ -56,4 +56,18 @@ describe('real collected-edition review flow', () => {
         await waitFor(()=>expect(screen.getByRole('status')).toHaveTextContent('Staging category is not configured'));
         expect(screen.queryByText('Downloading to the review area')).toBeNull();
     });
+    it('lets an administrator approve a held identity with a note, and hides it from members', async () => {
+        rows = [{ id:'intent', target, state:'HELD', candidates:[], selection:candidate, receipt:{ pages:120, identityVerified:false } }];
+        const view = render(<Review admin={false} canRequest publication />);
+        await screen.findByText('Publication: Waiting for a review');
+        expect(screen.getByText('Held because the archive has no edition details inside.')).toBeVisible();
+        expect(screen.queryByRole('button', { name:'Approve identity' })).toBeNull();
+        view.unmount();
+        render(<Review admin canRequest publication />);
+        const approve = await screen.findByRole('button', { name:'Approve identity' });
+        expect(approve).toBeDisabled();
+        fireEvent.change(screen.getByLabelText('Approval note'), { target: { value:'Cover and stories checked' } });
+        fireEvent.click(approve);
+        await waitFor(()=>expect(operations).toEqual([{ operation:'approveIdentity', id:'intent', note:'Cover and stories checked' }]));
+    });
 });
